@@ -7,6 +7,7 @@ depends: []
 === END MANIFEST === */
 // clang-format on
 
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <memory>
@@ -91,9 +92,11 @@ class QMC5883P
       size_t task_stack_depth = 1536)
       : rotation_(std::move(rotation)),
         topic_mag_(LibXR::Topic::CreateTopic<decltype(mag_data_)>(topic_name)),
-        i2c_(std::addressof(i2c)),
-        op_i2c_read_(sem_i2c_),
-        op_i2c_write_(sem_i2c_),
+        i2c_dev_(i2c.RegisterDevice(QMC5883P_I2C_ADDR)),
+        i2c_mem_read_(LibXR::MakeSync(i2c_dev_.MemRead,
+                                      std::chrono::milliseconds{kI2cTimeoutMs})),
+        i2c_mem_write_(LibXR::MakeSync(i2c_dev_.MemWrite,
+                                       std::chrono::milliseconds{kI2cTimeoutMs})),
         cmd_file_(LibXR::RamFS::CreateFile("qmc5883p", CommandFunc, this))
   {
     ramfs.Add(cmd_file_);
@@ -154,13 +157,24 @@ class QMC5883P
    */
   static void ThreadFunc(QMC5883P* sensor)
   {
+    bool read_failed = false;
     // 轮询状态寄存器获取数据就绪状态
     while (true)
     {
       // 200Hz ODR -> 5ms 一次新数据，这里用 5ms 周期轮询
       LibXR::Thread::Sleep(5);
 
-      uint8_t st = sensor->ReadReg(QMC5883P_REG_STATUS);
+      bool st_ok = false;
+      const uint8_t st = sensor->ReadReg(QMC5883P_REG_STATUS, &st_ok);
+      if (!st_ok)
+      {
+        if (!read_failed)
+        {
+          read_failed = true;
+          XR_LOG_WARN("QMC5883P: I2C read failed.\r\n");
+        }
+        continue;
+      }
 
       if (st & QMC5883P_STATUS_OVFL)
       {
@@ -170,9 +184,21 @@ class QMC5883P
       if (st & QMC5883P_STATUS_DRDY)
       {
         // DRDY 置 1，数据就绪
-        sensor->ReadMagnetometer();
-        sensor->ParseMagData();
-        sensor->topic_mag_.Publish(sensor->mag_data_);
+        if (sensor->ReadMagnetometer())
+        {
+          read_failed = false;
+          sensor->ParseMagData();
+          sensor->topic_mag_.Publish(sensor->mag_data_);
+        }
+        else if (!read_failed)
+        {
+          read_failed = true;
+          XR_LOG_WARN("QMC5883P: I2C read failed.\r\n");
+        }
+      }
+      else
+      {
+        read_failed = false;
       }
     }
   }
@@ -182,11 +208,12 @@ class QMC5883P
    *        Read the 6 raw magnetic-field bytes starting at X_LSB into the internal
    *        buffer.
    */
-  void ReadMagnetometer()
+  bool ReadMagnetometer()
   {
     // 从 X LSB(0x01) 连读 6 字节到 Z MSB(0x06)
-    i2c_->MemRead(QMC5883P_I2C_ADDR, QMC5883P_REG_X_LSB, read_buffer_, op_i2c_read_,
-                  LibXR::I2C::MemAddrLength::BYTE_8);
+    return i2c_mem_read_(QMC5883P_REG_X_LSB,
+                         LibXR::RawData(read_buffer_, sizeof(read_buffer_)),
+                         LibXR::I2C::MemAddrLength::BYTE_8) == LibXR::ErrorCode::OK;
   }
 
   /**
@@ -225,11 +252,16 @@ class QMC5883P
    * @return 寄存器值。
    *         Register value.
    */
-  uint8_t ReadReg(uint8_t reg)
+  uint8_t ReadReg(uint8_t reg, bool* ok = nullptr)
   {
     uint8_t data = 0;
-    i2c_->MemRead(QMC5883P_I2C_ADDR, reg, data, op_i2c_read_);
-    return data;
+    const auto ec = i2c_mem_read_(
+        reg, LibXR::RawData(&data, sizeof(data)), LibXR::I2C::MemAddrLength::BYTE_8);
+    if (ok != nullptr)
+    {
+      *ok = (ec == LibXR::ErrorCode::OK);
+    }
+    return ec == LibXR::ErrorCode::OK ? data : 0U;
   }
 
   /**
@@ -243,21 +275,16 @@ class QMC5883P
    */
   void WriteReg(uint8_t reg, uint8_t val)
   {
-    i2c_->MemWrite(QMC5883P_I2C_ADDR, reg, val, op_i2c_write_);
+    [[maybe_unused]] const auto ec = i2c_mem_write_(
+        reg, LibXR::ConstRawData(&val, sizeof(val)), LibXR::I2C::MemAddrLength::BYTE_8);
   }
 
   /**
-   * @brief 监控回调：数据溢出或出现 NaN、Inf 时输出告警。
-   *        Monitor callback: log a warning on data overflow or when the data contains
-   *        NaN or Inf.
+   * @brief 监控回调：数据出现 NaN 或 Inf 时输出告警。
+   *        Monitor callback: log a warning when the data contains NaN or Inf.
    */
   void OnMonitor(void)
   {
-    uint8_t st = ReadReg(QMC5883P_REG_STATUS);
-    if (st & QMC5883P_STATUS_OVFL)
-    {
-      XR_LOG_WARN("QMC5883P: data overflow.\r\n");
-    }
     if (std::isnan(mag_data_.x()) || std::isnan(mag_data_.y()) ||
         std::isnan(mag_data_.z()) || std::isinf(mag_data_.x()) ||
         std::isinf(mag_data_.y()) || std::isinf(mag_data_.z()))
@@ -309,15 +336,15 @@ class QMC5883P
   }
 
  private:
+  static constexpr uint32_t kI2cTimeoutMs = 20U;
+
   LibXR::Quaternion<float> rotation_;
   Eigen::Matrix<float, 3, 1> mag_data_{0, 0, 0};
   LibXR::Topic topic_mag_;
 
-  LibXR::I2C* i2c_;
-
-  LibXR::Semaphore sem_i2c_;
-  LibXR::ReadOperation op_i2c_read_;
-  LibXR::WriteOperation op_i2c_write_;
+  LibXR::I2CDevice i2c_dev_;
+  LibXR::SyncTimed<&LibXR::I2CDevice::MemRead> i2c_mem_read_;
+  LibXR::SyncTimed<&LibXR::I2CDevice::MemWrite> i2c_mem_write_;
 
   uint8_t read_buffer_[QMC5883P_MAG_RX_LEN] = {};
 
