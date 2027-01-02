@@ -7,9 +7,12 @@ depends: []
 === END MANIFEST === */
 // clang-format on
 
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <memory>
 
 #include "i2c.hpp"
@@ -17,6 +20,7 @@ depends: []
 #include "message.hpp"
 #include "ramfs.hpp"
 #include "thread.hpp"
+#include "timebase.hpp"
 #include "transform.hpp"
 
 // ---------------- QMC5883P Registers ----------------
@@ -84,23 +88,18 @@ class QMC5883P
    * @param task_stack_depth 采集线程栈深。
    *                         Stack depth of the acquisition thread.
    */
-  QMC5883P(
-      LibXR::I2C& i2c,
-      LibXR::RamFS& ramfs,
-      LibXR::Quaternion<float>&& rotation = {1.0f, 0.0f, 0.0f, 0.0f},
-      const char* topic_name = "qmc5883p_mag",
-      size_t task_stack_depth = 1536)
+  QMC5883P(LibXR::I2C& i2c, LibXR::RamFS& ramfs,
+           LibXR::Quaternion<float>&& rotation = {1.0f, 0.0f, 0.0f, 0.0f},
+           const char* topic_name = "qmc5883p_mag", size_t task_stack_depth = 1536)
       : rotation_(std::move(rotation)),
         topic_mag_(LibXR::Topic::CreateTopic<decltype(mag_data_)>(topic_name)),
         i2c_dev_(i2c.RegisterDevice(QMC5883P_I2C_ADDR)),
-        i2c_mem_read_(LibXR::MakeSync(i2c_dev_.MemRead,
-                                      std::chrono::milliseconds{kI2cTimeoutMs})),
+        i2c_mem_read_(
+            LibXR::MakeSync(i2c_dev_.MemRead, std::chrono::milliseconds{I2C_TIMEOUT_MS})),
         i2c_mem_write_(LibXR::MakeSync(i2c_dev_.MemWrite,
-                                       std::chrono::milliseconds{kI2cTimeoutMs})),
+                                       std::chrono::milliseconds{I2C_TIMEOUT_MS})),
         cmd_file_(LibXR::RamFS::CreateFile("qmc5883p", CommandFunc, this))
   {
-    ramfs.Add(cmd_file_);
-
     while (!Init())
     {
       XR_LOG_ERROR("QMC5883P: Init failed, retrying...\r\n");
@@ -108,6 +107,7 @@ class QMC5883P
     }
 
     XR_LOG_PASS("QMC5883P: Init succeeded.\r\n");
+    ramfs.Add(cmd_file_);
     thread_.Create(this, ThreadFunc, "qmc5883p_thread", task_stack_depth,
                    LibXR::Thread::Priority::REALTIME);
   }
@@ -132,14 +132,12 @@ class QMC5883P
       return false;
     }
 
-    // 轴符号配置：datasheet 示例 0x06
-    WriteReg(QMC5883P_REG_AXIS_CFG, QMC5883P_AXIS_CFG_DEFAULT);
-
-    // Set/Reset 打开，量程设为 ±8G（CTRL2 = 0x08）
-    WriteReg(QMC5883P_REG_CTRL2, QMC5883P_CTRL2_SETRESET_ON_8G);
-
-    // Normal mode, ±8G, ODR=200Hz，高 OSR（CTRL1 = 0xCD）
-    WriteReg(QMC5883P_REG_CTRL1, QMC5883P_CTRL1_NORMAL_8G_200HZ);
+    if (!WriteReg(QMC5883P_REG_AXIS_CFG, QMC5883P_AXIS_CFG_DEFAULT) ||
+        !WriteReg(QMC5883P_REG_CTRL2, QMC5883P_CTRL2_SETRESET_ON_8G) ||
+        !WriteReg(QMC5883P_REG_CTRL1, QMC5883P_CTRL1_NORMAL_8G_200HZ))
+    {
+      return false;
+    }
 
     // 等待内部完成第一次转换
     LibXR::Thread::Sleep(5);
@@ -158,6 +156,7 @@ class QMC5883P
   static void ThreadFunc(QMC5883P* sensor)
   {
     bool read_failed = false;
+    uint32_t last_ovfl_warn_ms = 0U;
     // 轮询状态寄存器获取数据就绪状态
     while (true)
     {
@@ -178,7 +177,13 @@ class QMC5883P
 
       if (st & QMC5883P_STATUS_OVFL)
       {
-        XR_LOG_WARN("QMC5883P: data overflow.\r\n");
+        const uint32_t now_ms = static_cast<uint32_t>(LibXR::Timebase::GetMilliseconds());
+        if (last_ovfl_warn_ms == 0U ||
+            ((now_ms | 1U) - last_ovfl_warn_ms) >= I2C_WARN_INTERVAL_MS)
+        {
+          last_ovfl_warn_ms = now_ms | 1U;
+          XR_LOG_WARN("QMC5883P: data overflow.\r\n");
+        }
       }
 
       if (st & QMC5883P_STATUS_DRDY)
@@ -257,11 +262,13 @@ class QMC5883P
     uint8_t data = 0;
     const auto ec = i2c_mem_read_(
         reg, LibXR::RawData(&data, sizeof(data)), LibXR::I2C::MemAddrLength::BYTE_8);
-    if (ok != nullptr)
+    if (ok != nullptr) *ok = (ec == LibXR::ErrorCode::OK);
+    if (ec != LibXR::ErrorCode::OK)
     {
-      *ok = (ec == LibXR::ErrorCode::OK);
+      LogI2cError("read", reg, ec);
+      return 0U;
     }
-    return ec == LibXR::ErrorCode::OK ? data : 0U;
+    return data;
   }
 
   /**
@@ -273,10 +280,16 @@ class QMC5883P
    * @param val 写入值。
    *            Value to write.
    */
-  void WriteReg(uint8_t reg, uint8_t val)
+  bool WriteReg(uint8_t reg, uint8_t val)
   {
-    [[maybe_unused]] const auto ec = i2c_mem_write_(
-        reg, LibXR::ConstRawData(&val, sizeof(val)), LibXR::I2C::MemAddrLength::BYTE_8);
+    const auto ec = i2c_mem_write_(reg, LibXR::ConstRawData(&val, sizeof(val)),
+                                   LibXR::I2C::MemAddrLength::BYTE_8);
+    if (ec != LibXR::ErrorCode::OK)
+    {
+      LogI2cError("write", reg, ec);
+      return false;
+    }
+    return true;
   }
 
   /**
@@ -336,7 +349,21 @@ class QMC5883P
   }
 
  private:
-  static constexpr uint32_t kI2cTimeoutMs = 20U;
+  static constexpr uint32_t I2C_TIMEOUT_MS = 20U;
+  static constexpr uint32_t I2C_WARN_INTERVAL_MS = 1000U;
+  uint32_t last_i2c_warn_ms_ = 0U;
+
+  void LogI2cError(const char* op, uint8_t reg, LibXR::ErrorCode ec)
+  {
+    const uint32_t now_ms = static_cast<uint32_t>(LibXR::Timebase::GetMilliseconds());
+    if (last_i2c_warn_ms_ == 0U ||
+        ((now_ms | 1U) - last_i2c_warn_ms_) >= I2C_WARN_INTERVAL_MS)
+    {
+      last_i2c_warn_ms_ = now_ms | 1U;
+      XR_LOG_WARN("QMC5883P: I2C %s reg 0x%02X failed (ec=%d).\r\n", op, reg,
+                  static_cast<int>(ec));
+    }
+  }
 
   LibXR::Quaternion<float> rotation_;
   Eigen::Matrix<float, 3, 1> mag_data_{0, 0, 0};
